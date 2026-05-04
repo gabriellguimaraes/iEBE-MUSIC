@@ -30,6 +30,7 @@ known_initial_types = [
 known_afterburner_types = [
     "UrQMD",
     "decay",
+    "none",
 ]
 
 support_cluster_list = [
@@ -505,7 +506,7 @@ do
     rm -fr UrQMD_results/particle_list_${iev}.bin
 done
 """)
-    elif afterburner_type == "decay":
+    elif afterburner_type in ("decay", "none"):
         script.write("""
     cat particle_samples.bin >> ../UrQMD_results/particle_list.bin
     rm -fr particle_samples.bin

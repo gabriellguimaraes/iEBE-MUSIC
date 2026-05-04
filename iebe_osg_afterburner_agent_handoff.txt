@@ -1,0 +1,423 @@
+Task: document iEBE-MUSIC dev-branch functionality for a three-branch afterburner campaign on OSG
+
+Context
+=======
+
+We want to run a simulation campaign using iEBE-MUSIC on OSG.
+
+The physics chain is:
+
+    IP-Glasma + MUSIC + iSS + UrQMD
+
+The campaign should produce three comparable branches:
+
+    1. no-afterburner / no decays
+    2. iSS decays only
+    3. full afterburner = UrQMD rescattering + decays
+
+All three branches should use:
+
+    - the same design points
+    - the same number of events per design point
+    - 1000 events per design point per branch
+
+The model design has 11 free parameters. The important point is that IP-Glasma t_max and MUSIC tau_0 should be equal at each design point, so they count as one shared parameter, not two independent parameters.
+
+Conceptually, the design parameters are:
+
+    - Qsmuratio
+    - shared t_max / tau_0
+    - eta/s(T) parameters
+    - zeta/s(T) parameters
+    - switching / freezeout temperature
+
+We want to change iEBE as little as possible.
+
+We also want to preserve the stock iEBE HDF5 output format as much as possible. We do not want to invent a new combined HDF5 schema unless absolutely necessary.
+
+Important OSG constraint
+========================
+
+This campaign will run on OSG.
+
+Therefore, the agent should focus on:
+
+    Cluster_supports/OSG/
+    OSG submission behavior
+    OSG input transfer
+    OSG output transfer
+    OSG-generated run_singularity.sh
+    OSG job working directories
+    OSG compatibility with the Singularity/Apptainer container
+
+Support for other clusters can be ignored, except when those scripts are useful as references for how the iEBE workflow is expected to run.
+
+For example, WSUgrid or other cluster support scripts should not be patched unless they are directly used by the OSG workflow or provide useful reference logic. The deliverable should explicitly distinguish OSG-required changes from non-OSG reference material.
+
+Main deliverable
+================
+
+Produce a detailed Markdown file describing the current functionality of the iEBE-MUSIC dev branch, with special attention to the parts relevant for this three-branch afterburner study.
+
+The Markdown should document:
+
+    - how afterburner_type is defined and validated
+    - how afterburner_type controls the generated workflow
+    - how afterburner_type = "decay" interacts with iSS perform_decays
+    - how afterburner_type = "urqmd" interacts with iSS and UrQMD
+    - whether iSS can currently be run with perform_decays = 0 and no UrQMD
+    - how MUSIC surface files are saved
+    - whether existing hydro/surface files can be reused
+    - how SPVN analysis is run
+    - how spvn_results_<event_id>.h5 files are produced
+    - how OSG jobs are generated
+    - how OSG run_singularity.sh is generated
+    - what files OSG transfers in and out by default
+    - how random seeds are passed, especially to IP-Glasma
+    - whether the needed changes require rebuilding the container or can be done by modifying/mounting scripts
+
+The Markdown should compare two possible plans.
+
+Plan A: Add afterburner_type = "none" and run the three branches independently
+================================================================================
+
+This is the safer baseline plan.
+
+The idea is to run three separate iEBE campaigns for each design point:
+
+    1. afterburner_type = "none"
+       MUSIC -> iSS sampling with perform_decays = 0
+       no UrQMD
+
+    2. afterburner_type = "decay"
+       MUSIC -> iSS with resonance decays
+       no UrQMD
+
+    3. afterburner_type = "urqmd"
+       MUSIC -> iSS without decays -> UrQMD
+
+In Plan A, we do not reuse the same MUSIC surface file. Each branch independently runs IP-Glasma + MUSIC. The branches are made comparable by using the same design points and synchronized seeds.
+
+Advantages:
+
+    - minimal workflow changes
+    - closest to stock iEBE behavior
+    - easiest OSG submission
+    - easiest output collection
+    - stock HDF5 output can probably be preserved
+    - no need to transfer saved surface files between jobs
+    - no custom paired HDF5 format
+    - no complicated restart/reuse logic
+
+Disadvantage:
+
+    - IP-Glasma + MUSIC are repeated three times
+
+Minimal desired behavior for the new branch:
+
+    afterburner_type = "none"
+
+should mean:
+
+    - run IP-Glasma
+    - run MUSIC
+    - run iSS
+    - set perform_decays = 0
+    - do not run UrQMD
+    - run the normal SPVN analysis if possible
+    - produce the normal HDF5 output:
+          EVENT_RESULTS_<event_id>/spvn_results_<event_id>.h5
+
+Files to inspect/change for Plan A
+----------------------------------
+
+1. generate_jobs.py
+
+This is likely the main file for Plan A.
+
+The agent should inspect where valid afterburner_type values are defined. Currently we expect only:
+
+    "decay"
+    "urqmd"
+
+to be recognized.
+
+Add a third valid mode, preferably:
+
+    "none"
+
+or, if the existing naming convention suggests otherwise:
+
+    "no_afterburner"
+
+The new mode should generate a workflow that runs iSS with perform_decays = 0, skips UrQMD, and still produces stock analysis/HDF5 output.
+
+The agent should inspect how run_afterburner.sh is generated for the existing "decay" and "urqmd" branches and decide the smallest possible way to add the "none" branch.
+
+2. config/parameters_dict_master.py
+
+The agent should inspect how afterburner_type modifies iss_dict.
+
+Known behavior to verify:
+
+    if afterburner_type == "decay":
+        iss_dict["perform_decays"] = 1
+
+For the new "none" branch, we want:
+
+    if afterburner_type == "none":
+        iss_dict["perform_decays"] = 0
+        do not run UrQMD
+
+The agent should verify which iSS output format settings are needed so that the normal analysis toolkit can read the undecayed particle sample.
+
+The agent should also verify whether afterburner_type = "urqmd" explicitly forces perform_decays = 0 or merely relies on the default. If it only relies on the default, the Markdown should warn that the user parameter file must not accidentally set perform_decays = 1 for UrQMD.
+
+3. codes/hydro_plus_UrQMD_driver.py
+
+Plan A should avoid patching this file if possible.
+
+However, the agent should inspect whether this driver assumes afterburner_type is only "decay" or "urqmd". If the driver has explicit branching that prevents a "none" option from running analysis/HDF5 production, then a minimal patch may be needed.
+
+The goal is not to rewrite HDF5 production. The new "none" mode should use the existing output style.
+
+4. Cluster_supports/OSG/generate_submission_script.py
+
+For Plan A, this should ideally not need significant changes, because each branch is a normal stock-style iEBE run.
+
+However, the agent must inspect this file because this campaign will run on OSG.
+
+The agent should document:
+
+    - how the OSG submit file is generated
+    - how run_singularity.sh is generated
+    - what arguments run_singularity.sh passes to iEBE
+    - what input files are transferred
+    - what output files are transferred
+    - whether the expected output path assumes the stock spvn_results_<event_id>.h5 location
+    - whether the OSG script assumes afterburner_type is only "decay" or "urqmd"
+
+5. utilities/collect_events.sh and utilities/combine_multiple_hdf5.py
+
+These should probably not need changes in Plan A.
+
+The agent should inspect them only enough to verify that stock HDF5 outputs can be collected branch-by-branch.
+
+Preferred output organization for Plan A:
+
+    design_XXXX/
+        no_afterburner/
+            spvn_results_*.h5
+
+        iss_decays/
+            spvn_results_*.h5
+
+        full_afterburner/
+            spvn_results_*.h5
+
+or after merging:
+
+    design_XXXX_no_afterburner.h5
+    design_XXXX_iss_decays.h5
+    design_XXXX_full_afterburner.h5
+
+Plan B: Run the three afterburner options from existing MUSIC surface files
+===========================================================================
+
+This is the more advanced and more statistically elegant plan.
+
+The idea is:
+
+    For each event:
+
+        1. Run IP-Glasma + MUSIC once.
+        2. Save the MUSIC freezeout surface.
+        3. Reuse the same surface to run:
+              a. iSS with perform_decays = 0, no UrQMD
+              b. iSS with perform_decays = 1, no UrQMD
+              c. iSS with perform_decays = 0, then UrQMD
+
+This gives true event-by-event pairing at fixed initial condition and fixed hydro evolution.
+
+Advantages:
+
+    - best paired comparison
+    - same IP-Glasma event
+    - same MUSIC hydro event
+    - smaller statistical uncertainty for branch differences
+    - avoids repeating hydro if implemented cleanly
+
+Disadvantages:
+
+    - more custom workflow logic
+    - requires saving and reusing surface files
+    - requires careful folder reconstruction
+    - requires OSG input/output handling for saved surfaces
+    - more fragile than Plan A
+    - probably requires more changes to the driver or execution layer
+
+Plan B should still try to preserve stock HDF5 output. The preferred output is not a new combined HDF5 schema. Instead, prefer three standard outputs:
+
+    branch_none/spvn_results_<event_id>.h5
+    branch_decay/spvn_results_<event_id>.h5
+    branch_urqmd/spvn_results_<event_id>.h5
+
+Files to inspect/change for Plan B
+----------------------------------
+
+1. codes/hydro_plus_UrQMD_driver.py
+
+This is the main file for Plan B.
+
+The agent should inspect and document the functions related to:
+
+    - running hydro
+    - detecting whether hydro already finished
+    - saving hydro surfaces
+    - preparing surface files for iSS/UrQMD
+    - running iSS
+    - running UrQMD
+    - running SPVN analysis
+    - producing HDF5 output
+    - cleaning up temporary folders
+
+Specific questions to answer:
+
+    - Does the driver skip MUSIC if hydro_results_<event_id>/run.log already exists and indicates success?
+    - What exact files are needed from hydro_results_<event_id> to run iSS or UrQMD later?
+    - Are surface*.dat and music_input sufficient?
+    - Does save_hydro_surfaces = True preserve all necessary files?
+    - Does the cleanup logic delete hydro_results_<event_id> unless a save flag is enabled?
+    - Can prepare_surface_files_for_urqmd(...) be reused for afterburner-only jobs?
+    - Is there an existing clean way to start from a saved surface, or only an implicit restart/reuse behavior inside the usual EVENT_RESULTS_<event_id> structure?
+
+The minimal Plan B goal would be an afterburner-only mode that starts from:
+
+    EVENT_RESULTS_<event_id>/
+        hydro_results_<event_id>/
+            surface*.dat
+            music_input
+            run.log
+
+and then runs one selected branch.
+
+2. generate_jobs.py
+
+The agent should inspect how the current run_afterburner.sh is generated for "decay" and "urqmd".
+
+For Plan B, the agent should determine whether the smaller patch is:
+
+    - adding an afterburner-only mode to generate_jobs.py, or
+    - factoring out the afterburner script generation so it can be called using saved surfaces, or
+    - writing a small OSG-specific wrapper that reconstructs the expected event folder and calls existing scripts
+
+Plan B still needs the no-afterburner option, so the "none" mode from Plan A is probably also required.
+
+3. config/parameters_dict_master.py
+
+The agent should ensure that the three branches correspond to:
+
+    none:
+        iSS perform_decays = 0
+        no UrQMD
+
+    decay:
+        iSS perform_decays = 1
+        no UrQMD
+
+    urqmd:
+        iSS perform_decays = 0
+        run UrQMD
+
+The agent should document whether these settings are forced by the master dictionary logic or merely implied by defaults.
+
+4. Cluster_supports/OSG/generate_submission_script.py
+
+This file is likely important for Plan B because we need OSG to handle saved surfaces.
+
+The agent should inspect and document:
+
+    - how run_singularity.sh is generated
+    - whether it is generated directly or copied from a template
+    - what files are listed in transfer_input_files
+    - what files are listed in transfer_output_files
+    - how checkpoint files are configured
+    - whether the script can be extended to use a custom runner
+    - where the expected final HDF5 path is hardcoded
+
+For Plan B, OSG needs one of the following strategies:
+
+    Option 1:
+        transfer a tarball containing saved EVENT_RESULTS_<event_id>/hydro_results_<event_id> folders
+
+    Option 2:
+        fetch saved surfaces from shared storage / OSDF / stash
+
+    Option 3:
+        run hydro and all three afterburner branches inside the same OSG job
+
+The agent should recommend the minimal OSG-compatible approach.
+
+Important: if Cluster_supports/OSG/generate_submission_script.py generates run_singularity.sh directly, then patching a standalone run_singularity.sh template is not enough.
+
+5. utilities/collect_events.sh and utilities/combine_multiple_hdf5.py
+
+These may need changes only if Plan B changes the output layout.
+
+We prefer not to change HDF5 internals.
+
+If Plan B produces branch-specific directories with stock spvn_results_<event_id>.h5 files, these utilities may be reused by running collection separately for each branch.
+
+Container considerations
+========================
+
+The agent should explicitly discuss whether each plan requires rebuilding the container.
+
+The working assumption is:
+
+    - If we only change Python scripts, shell scripts, parameter files, or OSG wrappers, we may avoid rebuilding the container by copying/mounting the modified iEBE repo/scripts into the OSG job and running those instead of the container's /opt/iEBE-MUSIC copy.
+
+    - If we modify compiled physics codes such as MUSIC, iSS, UrQMD, IP-Glasma, or compiled analysis tools, then a new container or recompilation would probably be required.
+
+For Plan A, the goal is to avoid modifying compiled code and preferably avoid rebuilding the container.
+
+For Plan B, the goal is also to avoid compiled-code changes, but it may require more careful control over which copy of the Python driver/scripts the OSG job executes.
+
+Random seeds
+============
+
+The agent should inspect and document seed handling.
+
+We care especially about whether IP-Glasma seeds can be synchronized across branches.
+
+The Markdown should answer:
+
+    - where the random seed enters the workflow
+    - whether the OSG process/job ID modifies the seed
+    - whether IP-Glasma receives the seed through ipglasma_dict
+    - whether useTimeForSeed or useSeedList affects reproducibility
+    - how to ensure the same design_id/event_id gets the same IP-Glasma seed across branches
+
+For Plan A, synchronized seeds are especially important because MUSIC is run separately for each branch.
+
+Expected recommendation
+=======================
+
+The Markdown should likely recommend Plan A as the first production baseline:
+
+    Add afterburner_type = "none".
+    Run the three branches independently.
+    Use the same design points.
+    Use synchronized seeds.
+    Keep stock HDF5 outputs.
+    Avoid surface reuse initially.
+    Focus only on the OSG workflow.
+
+Plan B should be described as an optional optimization:
+
+    Save hydro surfaces.
+    Develop an afterburner-only workflow from existing EVENT_RESULTS_<event_id>/hydro_results_<event_id>.
+    Test it on a small OSG pilot before relying on it for production.
+    Still preserve stock HDF5 outputs if possible.
+
+Do not spend effort supporting other clusters unless their scripts are needed as references.

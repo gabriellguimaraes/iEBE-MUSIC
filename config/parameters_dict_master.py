@@ -14,7 +14,7 @@ control_dict = {
     'initial_state_type':
         "3DMCGlauber_dynamical",  # options: IPGlasma, IPGlasma+KoMPoST,
     #          3DMCGlauber_dynamical, 3DMCGlauber_consttau
-    'afterburner_type': "UrQMD",  # options: UrQMD, decay
+    'afterburner_type': "UrQMD",  # options: UrQMD, decay, none
     'save_ipglasma_results': False,  # flag to save IPGlasma results
     'save_kompost_results': False,  # flag to save kompost results
     'save_hydro_surfaces': False,  # flag to save hydro surfaces
@@ -687,6 +687,30 @@ path_list = [
 ]
 
 
+def normalize_afterburner_parameters(afterburner_type):
+    """Set iSS and SPVN input modes for the selected afterburner branch."""
+    if afterburner_type == "decay":
+        iss_dict['use_OSCAR_format'] = 0
+        iss_dict['use_binary_format'] = 1
+        iss_dict['perform_decays'] = 1
+        hadronic_afterburner_toolkit_dict['read_in_mode'] = 9
+    elif afterburner_type == "none":
+        iss_dict['use_OSCAR_format'] = 0
+        iss_dict['use_binary_format'] = 1
+        iss_dict['perform_decays'] = 0
+        hadronic_afterburner_toolkit_dict['read_in_mode'] = 9
+    elif afterburner_type == "UrQMD":
+        iss_dict['use_OSCAR_format'] = 1
+        iss_dict['use_binary_format'] = 0
+        iss_dict['perform_decays'] = 0
+        hadronic_afterburner_toolkit_dict['read_in_mode'] = 21
+    else:
+        print("\U0001F6AB  "
+              + "Do not recognize the afterburner type: {}".format(
+                  afterburner_type))
+        sys.exit(1)
+
+
 def update_parameters_dict(par_dict_path, ran_seed):
     """This function update the parameters dictionaries with user's settings"""
     par_diretory = path.dirname(par_dict_path)
@@ -765,6 +789,8 @@ def update_parameters_dict(par_dict_path, ran_seed):
         afterburner_type = parameters_dict.control_dict['afterburner_type']
     except KeyError:
         afterburner_type = "UrQMD"
+    control_dict.update(parameters_dict.control_dict)
+    control_dict['afterburner_type'] = afterburner_type
     iss_dict.update(parameters_dict.iss_dict)
     iss_dict['randomSeed'] = ran_seed
     iss_dict['number_of_particles_needed'] = (int(
@@ -772,17 +798,19 @@ def update_parameters_dict(par_dict_path, ran_seed):
     hadronic_afterburner_toolkit_dict.update(
         parameters_dict.hadronic_afterburner_toolkit_dict)
     hadronic_afterburner_toolkit_dict['randomSeed'] = ran_seed
-    if afterburner_type == "decay":
-        iss_dict['use_OSCAR_format'] = 0
-        iss_dict['use_binary_format'] = 1
-        iss_dict['perform_decays'] = 1
-        hadronic_afterburner_toolkit_dict['read_in_mode'] = 9
+    normalize_afterburner_parameters(afterburner_type)
 
 
 def update_parameters_bayesian(bayes_file):
     parfile = open(bayes_file, "r")
     for line in parfile:
         key, val = line.split()
+        if key == "afterburner_type":
+            print("\U000026A0  "
+                  + "Ignoring Bayesian parameter 'afterburner_type'; "
+                  + "set control_dict['afterburner_type'] in the parameter "
+                  + "file instead.")
+            continue
         if key in control_dict.keys():
             control_dict[key] = int(val)
 
@@ -800,6 +828,7 @@ def update_parameters_bayesian(bayes_file):
 
         if key in hadronic_afterburner_toolkit_dict.keys():
             hadronic_afterburner_toolkit_dict[key] = float(val)
+    normalize_afterburner_parameters(control_dict['afterburner_type'])
 
 
 def output_parameters_to_files(workfolder="."):
