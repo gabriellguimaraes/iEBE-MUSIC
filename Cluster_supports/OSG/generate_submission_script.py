@@ -5,9 +5,70 @@
 import sys
 from os import path, makedirs
 import argparse
+import importlib.util
 import random
 
 FILENAME = "singularity.submit"
+MULTI_AFTERBURNER_CHOICES = [
+    "no_afterburner",
+    "iss_decays",
+    "urqmd_full",
+    "urqmd_decays",
+]
+
+
+def normalize_multi_afterburner_choices(control_dict):
+    choices = control_dict.get("afterburner_choices",
+                               MULTI_AFTERBURNER_CHOICES)
+    if isinstance(choices, str):
+        choices = [item.strip() for item in choices.split(",")]
+    choices = [str(choice).lower() for choice in choices if str(choice)]
+    unknown_choices = [
+        choice for choice in choices if choice not in MULTI_AFTERBURNER_CHOICES
+    ]
+    if len(choices) != len(set(choices)):
+        raise ValueError("afterburner_choices contains duplicate entries")
+    if len(choices) < 2 or len(choices) > 4:
+        raise ValueError("afterburner_choices must contain 2 to 4 branches")
+    if unknown_choices:
+        raise ValueError("Unknown afterburner choices: {}".format(
+            ", ".join(unknown_choices)))
+    return choices
+
+
+def load_parameter_module(param_file):
+    spec = importlib.util.spec_from_file_location("iebe_osg_parameters",
+                                                  path.abspath(param_file))
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def infer_afterburner_outputs(param_file):
+    if not path.exists(param_file):
+        return ("urqmd", [])
+    module = load_parameter_module(param_file)
+    afterburner_type = module.control_dict.get("afterburner_type",
+                                               "UrQMD").lower()
+    if afterburner_type == "multi":
+        return (afterburner_type,
+                normalize_multi_afterburner_choices(module.control_dict))
+    return (afterburner_type, [])
+
+
+def transfer_output_files_line(para_dict_):
+    event_folder = "playground/event_0/EVENT_RESULTS_$(Process)"
+    if para_dict_["transfer_output_mode"] == "event_folder":
+        return event_folder
+    afterburner_type, choices = infer_afterburner_outputs(
+        para_dict_["param_file"])
+    if afterburner_type == "multi":
+        return ", ".join([
+            "{0}/spvn_results_$(Process)_{1}.h5".format(event_folder, choice)
+            for choice in choices
+        ])
+    return "{}/spvn_results_$(Process).h5".format(event_folder)
+
 
 def print_usage():
     """This function prints out help messages"""
@@ -56,7 +117,7 @@ transfer_input_files = {0}
             "transfer_checkpoint_files = playground/event_0/EVENT_RESULTS_$(Process).tar.gz\n")
 
     script.write("""
-transfer_output_files = playground/event_0/EVENT_RESULTS_$(Process)/spvn_results_$(Process).h5
+transfer_output_files = {0}
 
 error = log/job.$(Cluster).$(Process).error
 output = log/job.$(Cluster).$(Process).output
@@ -78,12 +139,13 @@ on_exit_hold = (ExitBySignal == True) || (ExitCode != 0 && ExitCode != 73)
 
 # The below are good base requirements for first testing jobs on OSG,
 # if you don't have a good idea of memory and disk usage.
-request_cpus = {0:d}
-request_memory = {1:d} GB
+request_cpus = {1:d}
+request_memory = {2:d} GB
 request_disk = 2 GB
 
 # Queue one job with the above specifications.
-queue {2:d}""".format(para_dict_["n_threads"], para_dict_["memory_per_job"],
+queue {3:d}""".format(transfer_output_files_line(para_dict_),
+                      para_dict_["n_threads"], para_dict_["memory_per_job"],
                       para_dict_["n_jobs"]))
     script.close()
 
@@ -192,6 +254,11 @@ if __name__ == "__main__":
                         type=int,
                         default="2",
                         help='memory per job (GB)')
+    parser.add_argument('--transfer_output_mode',
+                        metavar='',
+                        choices=["h5", "event_folder"],
+                        default="h5",
+                        help='OSG output transfer mode')
 
     if len(sys.argv) < 2:
         parser.print_help()

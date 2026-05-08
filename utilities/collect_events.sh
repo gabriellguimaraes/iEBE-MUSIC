@@ -61,14 +61,14 @@ do
         if [ -e $urqmd_file ]; then
             urqmdstatus=true
         fi
-        if [ -a ${eventsPath}/${iev}/${spvn_folder_name}*${event_id}.h5 ]; then
+        if ls ${eventsPath}/${iev}/${spvn_folder_name}*.h5 >/dev/null 2>&1; then
             if [ "$hydrostatus" = true ]; then
                 mv ${eventsPath}/${iev}/${hydro_folder_name}*${event_id} $target_hydro_folder
             fi
             if [ "$urqmdstatus" = true ]; then
                 mv ${eventsPath}/${iev}/${UrQMD_file_name}*${event_id}.* $target_urqmd_folder
             fi
-            mv ${eventsPath}/${iev}/${spvn_folder_name}*${event_id}.h5 $target_spvn_folder
+            mv ${eventsPath}/${iev}/${spvn_folder_name}*.h5 $target_spvn_folder
             ((collected_eventNum++))
         fi
         ((total_eventNum++))
@@ -77,9 +77,26 @@ done
 
 echo "Collected events number: " $collected_eventNum " out of " $total_eventNum
 
-if [ -f ${target_folder}/${folderName}.h5 ]; then
-    mv ${target_folder}/${folderName}.h5 ${target_spvn_folder}
+branches="no_afterburner iss_decays urqmd_full urqmd_decays"
+found_multi=false
+for branch in $branches
+do
+    branch_folder=${target_folder}/SPVN_RESULTS_${branch}
+    mkdir -p ${branch_folder}
+    if ls ${target_spvn_folder}/${spvn_folder_name}*_${branch}.h5 >/dev/null 2>&1; then
+        found_multi=true
+        mv ${target_spvn_folder}/${spvn_folder_name}*_${branch}.h5 ${branch_folder}
+        ./combine_multiple_hdf5.py ${branch_folder}
+        mv SPVN_RESULTS_${branch}.h5 ${target_folder}/${folderName}_${branch}.h5
+    fi
+    rm -fr ${branch_folder}
+done
+
+if [ "$found_multi" = false ]; then
+    if [ -f ${target_folder}/${folderName}.h5 ]; then
+        mv ${target_folder}/${folderName}.h5 ${target_spvn_folder}
+    fi
+    ./combine_multiple_hdf5.py ${target_spvn_folder}
+    mv SPVN_RESULTS.h5 ${target_folder}/${folderName}.h5
 fi
-./combine_multiple_hdf5.py ${target_spvn_folder}
-mv SPVN_RESULTS.h5 ${target_folder}/${folderName}.h5
 rm -fr $target_spvn_folder

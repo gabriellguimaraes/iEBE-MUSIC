@@ -30,12 +30,57 @@ known_initial_types = [
 known_afterburner_types = [
     "urqmd",
     "decay",
+    "multi",
 ]
+
+multi_afterburner_choices = [
+    "no_afterburner",
+    "iss_decays",
+    "urqmd_full",
+    "urqmd_decays",
+]
+
+afterburner_branch_modes = {
+    "no_afterburner": "decay",
+    "iss_decays": "decay",
+    "urqmd_full": "urqmd",
+    "urqmd_decays": "urqmd",
+}
 
 support_cluster_list = [
     'nersc', 'wsugrid', "osg", "local", "guillimin", "mcgill", 'stampede2',
     "anvil"
 ]
+
+
+def normalize_multi_afterburner_choices(control_dict):
+    """Return validated branch choices for afterburner_type = multi."""
+    choices = control_dict.get("afterburner_choices",
+                               multi_afterburner_choices)
+    if isinstance(choices, str):
+        choices = [item.strip() for item in choices.split(",")]
+    choices = [str(choice).lower() for choice in choices if str(choice)]
+    if len(choices) != len(set(choices)):
+        raise ValueError("afterburner_choices contains duplicate entries")
+    if len(choices) < 2 or len(choices) > 4:
+        raise ValueError("afterburner_choices must contain 2 to 4 branches")
+    unknown_choices = [
+        choice for choice in choices if choice not in multi_afterburner_choices
+    ]
+    if unknown_choices:
+        raise ValueError("Unknown afterburner choices: {}".format(
+            ", ".join(unknown_choices)))
+    return choices
+
+
+def afterburner_uses_urqmd(afterburner_type, afterburner_choices):
+    """Return True when a staged event needs UrQMD runtime files."""
+    if afterburner_type == "urqmd":
+        return True
+    if afterburner_type == "multi":
+        return any(afterburner_branch_modes[choice] == "urqmd"
+                   for choice in afterburner_choices)
+    return False
 
 
 def write_script_header(cluster, script, n_threads, event_id, walltime,
@@ -230,7 +275,7 @@ wait
 
 def generate_full_job_script(cluster_name, folder_name, database, initial_type,
                              n_hydro, ev0_id, n_urqmd, n_threads, para_dict,
-                             afterburner_type):
+                             afterburner_type, afterburner_choices):
     """This function generates full job script"""
     working_folder = folder_name
     event_id = working_folder.split('/')[-1]
@@ -251,9 +296,12 @@ def generate_full_job_script(cluster_name, folder_name, database, initial_type,
             "OutputFileTag"]
     except:
         kompostFileName = "ekt"
+    afterburner_choices_arg = ",".join(afterburner_choices)
+    if afterburner_choices_arg == "":
+        afterburner_choices_arg = "none"
 
     script.write("""
-python3 hydro_plus_UrQMD_driver.py {0:s} {1:s} {2:d} {3:d} {4:d} {5:d} {6} {7} {8} {9} $seed_add {10} {11} {12} {13:s} {14:s}
+python3 hydro_plus_UrQMD_driver.py {0:s} {1:s} {2:d} {3:d} {4:d} {5:d} {6} {7} {8} {9} $seed_add {10} {11} {12} {13:s} {14:s} {15:s}
 """.format(initial_type, database, n_hydro, ev0_id, n_urqmd, n_threads,
            para_dict.control_dict["save_ipglasma_results"],
            para_dict.control_dict["save_kompost_results"],
@@ -261,7 +309,7 @@ python3 hydro_plus_UrQMD_driver.py {0:s} {1:s} {2:d} {3:d} {4:d} {5:d} {6} {7} {
            para_dict.control_dict["save_UrQMD_files"],
            para_dict.control_dict["compute_polarization"],
            para_dict.control_dict["compute_photon_emission"], enableCheckPoint,
-           afterburner_type, kompostFileName))
+           afterburner_type, kompostFileName, afterburner_choices_arg))
     script.write("""
 
 status=$?
@@ -465,6 +513,23 @@ def generate_script_afterburner(folder_name, HBT_flag, afterburner_type,
 unalias ls 2>/dev/null
 
 SubEventId=$1
+BranchName=${2:-}
+BranchMode="%s"
+
+if [ "$BranchMode" = "multi" ]; then
+    case "$BranchName" in
+        no_afterburner|iss_decays)
+            BranchMode="decay"
+            ;;
+        urqmd_full|urqmd_decays)
+            BranchMode="urqmd"
+            ;;
+        *)
+            echo "Unknown multi-afterburner branch: $BranchName"
+            exit 1
+            ;;
+    esac
+fi
 
 (
 cd UrQMDev_$SubEventId
@@ -488,16 +553,14 @@ do
     cp ../hydro_event/music_input results/music_input
     cp ../hydro_event/spectators.dat results/spectators.dat 2>/dev/null
     if [ $SubEventId = "0" ] && [ $iev -eq "0" ]; then
-    """)
+    """ % afterburner_type)
     script.write("    ./iSS.e randomSeed=$RANDOMSEED 2>&1 {0}".format(logfile))
     script.write("""
     else
         ./iSS.e randomSeed=$RANDOMSEED 2>&1 > run.log
     fi
-    """)
 
-    if afterburner_type == "urqmd":
-        script.write("""
+    if [ "$BranchMode" = "urqmd" ]; then
     cd ../osc2u
     ./osc2u.e < ../iSS/OSCAR.DAT > run.log
     mv fort.14 ../urqmd/OSCAR.input
@@ -505,7 +568,7 @@ do
     cd ../urqmd
     ./runqmd.sh > run.log
 """)
-        script.write("""
+    script.write("""
     mv particle_list.dat ../UrQMD_results/particle_list_${iev}.dat
     rm -fr OSCAR.input
     cd ..
@@ -513,15 +576,16 @@ do
     rm -fr UrQMD_results/particle_list_${iev}.dat
     cat UrQMD_results/particle_list_${iev}.bin >> UrQMD_results/particle_list.bin
     rm -fr UrQMD_results/particle_list_${iev}.bin
-done
-""")
-    elif afterburner_type == "decay":
-        script.write("""
+    elif [ "$BranchMode" = "decay" ]; then
     cat particle_samples.bin >> ../UrQMD_results/particle_list.bin
     rm -fr particle_samples.bin
     cd ..
+    else
+        echo "Unknown afterburner mode: $BranchMode"
+        exit 1
+    fi
 done
-        """)
+""")
     if HBT_flag:
         script.write("""
     cd hadronic_afterburner_toolkit
@@ -572,7 +636,8 @@ def generate_event_folders(initial_condition_database, initial_condition_type,
                            package_root_path, code_path, working_folder,
                            cluster_name, event_id, event_id_offset,
                            n_hydro_per_job, n_urqmd_per_hydro, n_threads,
-                           para_dict, afterburner_type, EOSType: int,
+                           para_dict, afterburner_type, afterburner_choices,
+                           EOSType: int,
                            EOSId: int, EOSFileName: str, debugFlag: bool):
     """This function creates the event folder structure"""
     event_folder = path.join(working_folder, 'event_%d' % event_id)
@@ -629,7 +694,7 @@ def generate_event_folders(initial_condition_database, initial_condition_type,
                              initial_condition_database, initial_condition_type,
                              n_hydro_per_job, event_id_offset,
                              n_urqmd_per_hydro, n_threads, para_dict,
-                             afterburner_type)
+                             afterburner_type, afterburner_choices)
 
     if initial_condition_type == "IPGlasma+KoMPoST":
         generate_script_kompost(event_folder, n_threads, logfile)
@@ -757,7 +822,7 @@ def generate_event_folders(initial_condition_database, initial_condition_type,
                                        'iSS_code/{}'.format(link_i))),
                 path.join(sub_event_folder, "iSS/{}".format(link_i))),
                             shell=True)
-        if afterburner_type == "urqmd":
+        if afterburner_uses_urqmd(afterburner_type, afterburner_choices):
             shutil.copytree(path.join(code_path, 'osc2u'),
                             path.join(sub_event_folder, 'osc2u'))
             shutil.copytree(path.join(code_path, 'urqmd'),
@@ -953,6 +1018,14 @@ def main():
         print("\U0001F6AB  "
               + f"Do not recognize the afterburner type: {afterburner_type}")
         exit(1)
+    afterburner_choices = []
+    if afterburner_type == "multi":
+        try:
+            afterburner_choices = normalize_multi_afterburner_choices(
+                parameter_dict.control_dict)
+        except ValueError as err:
+            print("\U0001F6AB  " + str(err))
+            exit(1)
 
     initial_condition_database = ""
     if initial_condition_type == "IPGlasma":
@@ -1106,8 +1179,8 @@ def main():
                                code_path, working_folder_name, cluster_name,
                                iev, event_id_offset, n_hydro_rescaled,
                                n_urqmd_per_hydro, n_threads, parameter_dict,
-                               afterburner_type, EOSType, EOSId, EOSFileName,
-                               debugFlag)
+                               afterburner_type, afterburner_choices, EOSType,
+                               EOSId, EOSFileName, debugFlag)
         event_id_offset += n_hydro_rescaled
     sys.stdout.write("\n")
     sys.stdout.flush()

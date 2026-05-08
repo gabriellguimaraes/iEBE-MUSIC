@@ -15,6 +15,48 @@ import numpy as np
 from fetch_IPGlasma_event_from_hdf5_database import fecth_an_IPGlasma_event, fecth_an_IPGlasma_event_Tmunu
 from fetch_3DMCGlauber_event_from_hdf5_database import fecth_an_3DMCGlauber_event
 
+MULTI_AFTERBURNER_CHOICES = [
+    "no_afterburner",
+    "iss_decays",
+    "urqmd_full",
+    "urqmd_decays",
+]
+
+AFTERBURNER_BRANCH_SPECS = {
+    "no_afterburner": {
+        "mode": "decay",
+        "perform_decays": 0,
+        "use_OSCAR_format": 0,
+        "use_binary_format": 1,
+        "read_in_mode": 9,
+        "burner_variant": None,
+    },
+    "iss_decays": {
+        "mode": "decay",
+        "perform_decays": 1,
+        "use_OSCAR_format": 0,
+        "use_binary_format": 1,
+        "read_in_mode": 9,
+        "burner_variant": None,
+    },
+    "urqmd_full": {
+        "mode": "urqmd",
+        "perform_decays": 0,
+        "use_OSCAR_format": 1,
+        "use_binary_format": 0,
+        "read_in_mode": 21,
+        "burner_variant": "full",
+    },
+    "urqmd_decays": {
+        "mode": "urqmd",
+        "perform_decays": 0,
+        "use_OSCAR_format": 1,
+        "use_binary_format": 0,
+        "read_in_mode": 21,
+        "burner_variant": "decays",
+    },
+}
+
 
 def print_usage():
     """This function prints out help messages"""
@@ -23,7 +65,56 @@ def print_usage():
           + "n_hydro_events hydro_event_id n_UrQMD n_threads "
           + "save_ipglasma_flag save_kompost_flag save_hydro_flag "
           + "save_urqmd_flag seed_add tau0 compute_polarization_flag "
-          + "compute_photons_flag enableCheckPoint")
+          + "compute_photons_flag enableCheckPoint afterburner_type "
+          + "[kompost_filename] [afterburner_choices]")
+
+
+def normalize_multi_afterburner_choices(choices_arg):
+    """Return validated branch choices for afterburner_type = multi."""
+    if choices_arg in ("", "none"):
+        choices = MULTI_AFTERBURNER_CHOICES
+    else:
+        choices = [item.strip() for item in choices_arg.split(",")]
+    choices = [choice.lower() for choice in choices if choice]
+    if len(choices) != len(set(choices)):
+        raise ValueError("afterburner_choices contains duplicate entries")
+    if len(choices) < 2 or len(choices) > 4:
+        raise ValueError("afterburner_choices must contain 2 to 4 branches")
+    unknown_choices = [
+        choice for choice in choices if choice not in MULTI_AFTERBURNER_CHOICES
+    ]
+    if unknown_choices:
+        raise ValueError("Unknown afterburner choices: {}".format(
+            ", ".join(unknown_choices)))
+    return choices
+
+
+def get_afterburner_branch_specs(afterburner_type, choices_arg):
+    """Expand the requested afterburner mode into runtime branch specs."""
+    if afterburner_type == "multi":
+        choices = normalize_multi_afterburner_choices(choices_arg)
+        specs = []
+        for choice in choices:
+            spec = AFTERBURNER_BRANCH_SPECS[choice].copy()
+            spec["key"] = choice
+            specs.append(spec)
+        return specs
+    if afterburner_type in ("urqmd", "decay"):
+        return [{"key": None, "mode": afterburner_type}]
+    raise ValueError("Unknown afterburner type: {}".format(afterburner_type))
+
+
+def branch_suffix(branch):
+    """Return the output suffix for a branch spec."""
+    if branch.get("key") is None:
+        return ""
+    return "_{}".format(branch["key"])
+
+
+def expected_h5_file(final_results_folder, event_id, branch):
+    return path.join(
+        final_results_folder,
+        "spvn_results_{}{}.h5".format(event_id, branch_suffix(branch)))
 
 
 def fecth_an_3DMCGlauber_smooth_event(database_path, iev):
@@ -353,6 +444,92 @@ def run_photon(final_results_folder, event_id):
     return (photon_success, photon_folder_name)
 
 
+def update_equal_sign_parameter_file(file_path, updates):
+    """Update key = value lines, appending missing keys."""
+    if not path.exists(file_path):
+        return
+    with open(file_path, "r", encoding="utf-8") as ftmp:
+        lines = ftmp.readlines()
+    remaining_keys = set(updates.keys())
+    new_lines = []
+    for line in lines:
+        new_line = line
+        for key, value in updates.items():
+            match = re.match(r"^(\s*{}\s*=\s*)(\S+)(.*)$".format(
+                re.escape(key)), line)
+            if match:
+                new_line = "{}{}{}\n".format(match.group(1), value,
+                                             match.group(3).rstrip("\n"))
+                remaining_keys.discard(key)
+                break
+        new_lines.append(new_line)
+    for key in sorted(remaining_keys):
+        new_lines.append("{} = {}\n".format(key, updates[key]))
+    with open(file_path, "w", encoding="utf-8") as ftmp:
+        ftmp.writelines(new_lines)
+
+
+def apply_branch_runtime_parameters(branch, n_urqmd, para_dict):
+    """Materialize branch-local iSS and analysis settings."""
+    if branch.get("key") is None:
+        return
+    iss_updates = {
+        "perform_decays": branch["perform_decays"],
+        "use_OSCAR_format": branch["use_OSCAR_format"],
+        "use_binary_format": branch["use_binary_format"],
+    }
+    hat_updates = {
+        "read_in_mode": branch["read_in_mode"],
+    }
+    n_folders = n_urqmd
+    if para_dict["compute_polarization"]:
+        n_folders += 1
+    for iev in range(n_folders):
+        update_equal_sign_parameter_file(
+            path.join("UrQMDev_{}".format(iev), "iSS", "iSS_parameters.dat"),
+            iss_updates)
+        update_equal_sign_parameter_file(
+            path.join("UrQMDev_{}".format(iev),
+                      "hadronic_afterburner_toolkit", "parameters.dat"),
+            hat_updates)
+    update_equal_sign_parameter_file(
+        path.join("hadronic_afterburner_toolkit", "parameters.dat"),
+        hat_updates)
+
+
+def set_urqmd_burner_variant(branch, n_urqmd):
+    """Switch local UrQMD burner files for full or decay-only branches."""
+    variant = branch.get("burner_variant")
+    if variant is None:
+        return True
+    for iev in range(n_urqmd):
+        urqmd_folder = path.join("UrQMDev_{}".format(iev), "urqmd")
+        burner = path.join(urqmd_folder, "uqmd.burner")
+        decay_backup = path.join(urqmd_folder,
+                                 "uqmd.burner.urqmd_decays_original")
+        full_burner = path.join(urqmd_folder, "uqmd.burner.full_urqmd_original")
+        if not path.exists(burner):
+            print("Missing UrQMD burner file: {}".format(burner), flush=True)
+            return False
+        if not path.exists(decay_backup):
+            shutil.copyfile(burner, decay_backup)
+        if variant == "decays":
+            if not path.exists(full_burner):
+                print("The urqmd_decays branch requires a custom image "
+                      "with uqmd.burner.full_urqmd_original",
+                      flush=True)
+                return False
+            shutil.copyfile(decay_backup, burner)
+        elif variant == "full":
+            if path.exists(full_burner):
+                shutil.copyfile(full_burner, burner)
+        else:
+            print("Unknown UrQMD burner variant: {}".format(variant),
+                  flush=True)
+            return False
+    return True
+
+
 def prepare_surface_files_for_urqmd(final_results_folder, hydro_folder_name,
                                     n_urqmd):
     """This function prepares hydro surface for hadronic casade"""
@@ -382,16 +559,23 @@ def prepare_surface_files_for_urqmd(final_results_folder, hydro_folder_name,
     return True
 
 
-def run_urqmd_event(event_id):
+def run_urqmd_event(run_args):
     """This function runs hadornic afterburner"""
-    call("bash ./run_afterburner.sh {0:d}".format(event_id), shell=True)
+    event_id, branch_key = run_args
+    branch_arg = ""
+    if branch_key is not None:
+        branch_arg = " {}".format(branch_key)
+    call("bash ./run_afterburner.sh {0:d}{1:s}".format(
+        event_id, branch_arg),
+         shell=True)
 
 
 def run_urqmd_shell(n_urqmd, final_results_folder, event_id, para_dict,
-                    startTime, checkPointFileName):
+                    startTime, checkPointFileName, branch):
     """This function runs urqmd events in parallel"""
     logo = "\U0001F5FF"
-    urqmdResults = "particle_list_{}.bin".format(event_id)
+    urqmdResults = "particle_list_{}{}.bin".format(event_id,
+                                                   branch_suffix(branch))
     results_folder = path.join(final_results_folder, urqmdResults)
     urqmd_success = False
 
@@ -419,9 +603,13 @@ def run_urqmd_shell(n_urqmd, final_results_folder, event_id, para_dict,
                     checkPoint(startTime, checkPointFileName,
                                final_results_folder)
 
-        print("{}  [{}] Running UrQMD ... ".format(logo, curr_time), flush=True)
+        print("{}  [{}] Running hadronic branch {} ... ".format(
+            logo, curr_time,
+            branch.get("key") or para_dict["afterburner_type"]),
+              flush=True)
         with Pool(processes=n_urqmd) as pool1:
-            pool1.map(run_urqmd_event, range(n_urqmd))
+            pool1.map(run_urqmd_event,
+                      [(iev, branch.get("key")) for iev in range(n_urqmd)])
 
         urqmdResFile = "particle_list.bin"
         for iev in range(1, n_urqmd):
@@ -437,10 +625,11 @@ def run_urqmd_shell(n_urqmd, final_results_folder, event_id, para_dict,
 
 
 def run_spvn_analysis(urqmd_file_path, n_threads, final_results_folder,
-                      event_id):
+                      event_id, branch):
     """This function runs analysis"""
     final_results_folder = path.join(final_results_folder,
-                                     "spvn_results_{0:s}".format(event_id))
+                                     "spvn_results_{0:s}{1:s}".format(
+                                         event_id, branch_suffix(branch)))
     if path.exists(final_results_folder):
         shutil.rmtree(final_results_folder)
     spvn_folder = "hadronic_afterburner_toolkit/results"
@@ -483,9 +672,21 @@ def check_an_event_is_good(event_folder):
     return True
 
 
-def zip_results_into_hdf5(final_results_folder, event_id, para_dict):
+def stage_file_for_hdf5(file_path, spvnfolder, copy_file):
+    if not path.isfile(file_path):
+        return
+    destination = path.join(spvnfolder, path.basename(file_path))
+    if copy_file:
+        shutil.copy2(file_path, destination)
+    else:
+        shutil.move(file_path, spvnfolder)
+
+
+def zip_results_into_hdf5(final_results_folder, event_id, para_dict, branch,
+                          copy_shared_files=False):
     """This function combines all the results into hdf5"""
-    results_name = f"spvn_results_{event_id}"
+    output_results_name = f"spvn_results_{event_id}{branch_suffix(branch)}"
+    group_name = f"spvn_results_{event_id}"
     initial_state_filelist1 = [
         f'NcollList{event_id}.dat',
         f'NpartList{event_id}.dat',
@@ -528,7 +729,7 @@ def zip_results_into_hdf5(final_results_folder, event_id, para_dict):
     ]
 
     hydrofolder = path.join(final_results_folder, f"hydro_results_{event_id}")
-    spvnfolder = path.join(final_results_folder, results_name)
+    spvnfolder = path.join(final_results_folder, output_results_name)
     photonFolder = path.join(final_results_folder, f"photon_results_{event_id}")
 
     spinfolder = path.join(final_results_folder, f"spin_results_{event_id}")
@@ -548,20 +749,20 @@ def zip_results_into_hdf5(final_results_folder, event_id, para_dict):
                                            f"ipglasma_results_{event_id}")
                 for inifilename in initial_state_filelist1:
                     inifile = path.join(initial_folder, inifilename)
-                    if path.isfile(inifile):
-                        shutil.move(inifile, spvnfolder)
+                    stage_file_for_hdf5(inifile, spvnfolder,
+                                        copy_shared_files)
                 if para_dict['save_ipglasma']:
                     for inifilename in initial_state_filelist2:
                         inifile = path.join(initial_folder, inifilename)
-                        if path.isfile(inifile):
-                            shutil.move(inifile, spvnfolder)
+                        stage_file_for_hdf5(inifile, spvnfolder,
+                                            copy_shared_files)
             if "3DMCGlauber" in para_dict['initial_type']:
                 for iniFilenamePattern in glauber_filelist:
                     iniFileList = glob(
                         path.join(final_results_folder, iniFilenamePattern))
                     for iniFile in iniFileList:
-                        if path.isfile(iniFile):
-                            shutil.move(iniFile, spvnfolder)
+                        stage_file_for_hdf5(iniFile, spvnfolder,
+                                            copy_shared_files)
 
             # save pre-equilibrium results
             if (para_dict['initial_type'] == "IPGlasma+KoMPoST"
@@ -570,34 +771,32 @@ def zip_results_into_hdf5(final_results_folder, event_id, para_dict):
                                          f"kompost_results_{event_id}")
                 for prefilename in pre_equilibrium_filelist:
                     prefile = path.join(preeq_folder, prefilename)
-                    if path.isfile(prefile):
-                        shutil.move(prefile, spvnfolder)
+                    stage_file_for_hdf5(prefile, spvnfolder, copy_shared_files)
 
         # save hydro evolution information
         for ipattern in hydro_info_filepattern:
             hydro_info_list = glob(path.join(hydrofolder, ipattern))
             for ihydrofile in hydro_info_list:
-                if path.isfile(ihydrofile):
-                    shutil.move(ihydrofile, spvnfolder)
+                stage_file_for_hdf5(ihydrofile, spvnfolder, copy_shared_files)
 
         # save photon results
         if para_dict['compute_photons']:
             for ipattern in photon_filepattern:
                 photonFileList = glob(path.join(photonFolder, ipattern))
                 for photonFile_i in photonFileList:
-                    if path.isfile(photonFile_i):
-                        shutil.move(photonFile_i, spvnfolder)
+                    stage_file_for_hdf5(photonFile_i, spvnfolder,
+                                        copy_shared_files)
 
         # save spin informaiton
         if para_dict["compute_polarization"]:
             for ipattern in spin_filepattern:
                 spin_list = glob(path.join(spinfolder, ipattern))
                 for ispinfile in spin_list:
-                    if path.isfile(ispinfile):
-                        shutil.move(ispinfile, spvnfolder)
+                    stage_file_for_hdf5(ispinfile, spvnfolder,
+                                        copy_shared_files)
 
-        hf = h5py.File(f"{results_name}.h5", "w")
-        gtemp = hf.create_group(f"{results_name}")
+        hf = h5py.File(f"{output_results_name}.h5", "w")
+        gtemp = hf.create_group(group_name)
         file_list = glob(path.join(spvnfolder, "*"))
         for file_path in file_list:
             file_name = file_path.split("/")[-1]
@@ -619,14 +818,20 @@ def zip_results_into_hdf5(final_results_folder, event_id, para_dict):
                 if header_text.startswith("#"):
                     h5data.attrs.create("header", np.bytes_(header_text))
         hf.close()
-        shutil.move(f"{results_name}.h5", final_results_folder)
+        shutil.move(f"{output_results_name}.h5", final_results_folder)
         shutil.rmtree(spvnfolder, ignore_errors=True)
     else:
         print(f"{spvnfolder} is broken, skipped", flush=True)
     return (status)
 
 
-def remove_unwanted_outputs(final_results_folder, event_id, para_dict):
+def remove_file_if_exists(file_path):
+    if path.exists(file_path):
+        remove(file_path)
+
+
+def remove_unwanted_outputs(final_results_folder, event_id, para_dict,
+                            branches=None):
     """
         This function removes all hydro surface file and UrQMD results
         if they are unwanted to save space
@@ -653,8 +858,13 @@ def remove_unwanted_outputs(final_results_folder, event_id, para_dict):
         shutil.rmtree(spinfolder, ignore_errors=True)
 
     if not para_dict["save_urqmd"]:
-        urqmd_results_name = "particle_list_{}.bin".format(event_id)
-        remove(path.join(final_results_folder, urqmd_results_name))
+        if branches is None:
+            branches = [{"key": None}]
+        for branch in branches:
+            urqmd_results_name = "particle_list_{}{}.bin".format(
+                event_id, branch_suffix(branch))
+            remove_file_if_exists(path.join(final_results_folder,
+                                            urqmd_results_name))
 
     if para_dict["compute_photons"]:
         photonfolder = path.join(final_results_folder,
@@ -688,6 +898,13 @@ def main(para_dict_):
 
     idx0 = para_dict_['hydro_id0']
     nev = para_dict_['n_hydro']
+    try:
+        afterburner_branches = get_afterburner_branch_specs(
+            para_dict_['afterburner_type'], para_dict_['afterburner_choices'])
+    except ValueError as err:
+        print("\U0001F6AB  {}".format(err), flush=True)
+        sys.exit(1)
+    multi_afterburner = para_dict_['afterburner_type'] == "multi"
     exitErrorTrigger = False
     exitErrorTriggerInitial = False
     for iev in range(nev):
@@ -709,12 +926,14 @@ def main(para_dict_):
 
         if path.exists(final_results_folder):
             print("{} exists ...".format(final_results_folder), flush=True)
-            results_file = path.join(final_results_folder,
-                                     "spvn_results_{}.h5".format(event_id))
             status = False
-            if path.exists(results_file):
+            expected_files = [
+                expected_h5_file(final_results_folder, event_id, branch)
+                for branch in afterburner_branches
+            ]
+            if all(path.exists(results_file) for results_file in expected_files):
                 status = True
-            else:
+            elif not multi_afterburner:
                 spvnfolder = path.join(final_results_folder,
                                        "spvn_results_{}".format(event_id))
                 if path.exists(spvnfolder):
@@ -803,34 +1022,60 @@ def main(para_dict_):
         nUrQMDFolder = n_urqmd
         if para_dict_["compute_polarization"]:
             nUrQMDFolder += 1
-        # if hydro finishes properly, we continue to do hadronic transport
-        status_success = prepare_surface_files_for_urqmd(
-            final_results_folder, hydro_folder_name, nUrQMDFolder)
-        if not status_success:
+        event_finished = True
+        for branch in afterburner_branches:
+            results_file = expected_h5_file(final_results_folder, event_id,
+                                            branch)
+            if path.exists(results_file):
+                print("{} exists. No need to rerun branch {}.".format(
+                    results_file,
+                    branch.get("key") or para_dict_["afterburner_type"]),
+                      flush=True)
+                continue
+            apply_branch_runtime_parameters(branch, n_urqmd, para_dict_)
+            if not set_urqmd_burner_variant(branch, n_urqmd):
+                event_finished = False
+                break
+
+            # if hydro finishes properly, prepare surfaces for this branch
+            status_success = prepare_surface_files_for_urqmd(
+                final_results_folder, hydro_folder_name, nUrQMDFolder)
+            if not status_success:
+                event_finished = False
+                break
+
+            urqmd_success, urqmd_file_path = run_urqmd_shell(
+                n_urqmd, final_results_folder, event_id, para_dict_,
+                startTime, CHECKPOINT_FILENAME, branch)
+            if not urqmd_success:
+                print("\U000026D4  {} did not finsh properly, skipped.".format(
+                    urqmd_file_path),
+                      flush=True)
+                event_finished = False
+                break
+
+            # finally collect results
+            run_spvn_analysis(urqmd_file_path, num_threads,
+                              final_results_folder, event_id, branch)
+
+            # zip results into a hdf5 database
+            status = zip_results_into_hdf5(
+                final_results_folder, event_id, para_dict_, branch,
+                copy_shared_files=multi_afterburner)
+            if not status:
+                event_finished = False
+                break
+
+            if para_dict_["check_point_flag"]:
+                checkPoint(startTime, CHECKPOINT_FILENAME,
+                           final_results_folder)
+
+        # remove the unwanted outputs if every selected branch finished
+        if event_finished:
+            remove_unwanted_outputs(final_results_folder, event_id, para_dict_,
+                                    afterburner_branches)
+        else:
             exitErrorTrigger = True
-            continue
-
-        # then run UrQMD events in parallel
-        urqmd_success, urqmd_file_path = run_urqmd_shell(
-            n_urqmd, final_results_folder, event_id, para_dict_, startTime,
-            CHECKPOINT_FILENAME)
-        if not urqmd_success:
-            print("\U000026D4  {} did not finsh properly, skipped.".format(
-                urqmd_file_path),
-                  flush=True)
-            continue
-
-        # finally collect results
-        run_spvn_analysis(urqmd_file_path, num_threads, final_results_folder,
-                          event_id)
-
-        # zip results into a hdf5 database
-        status = zip_results_into_hdf5(final_results_folder, event_id,
-                                       para_dict_)
-
-        # remove the unwanted outputs if event is finished properly
-        if status:
-            remove_unwanted_outputs(final_results_folder, event_id, para_dict_)
 
     if exitErrorTriggerInitial:
         sys.exit(71)
@@ -861,9 +1106,14 @@ if __name__ == "__main__":
         sys.exit(0)
 
     try:
-        KOMPOST_FILENAME = str(sys.argv[17])
+        KOMPOST_FILENAME = str(sys.argv[16])
     except IndexError:
         KOMPOST_FILENAME = "ekt_tIn01_tOut08"
+
+    try:
+        AFTERBURNER_CHOICES = str(sys.argv[17])
+    except IndexError:
+        AFTERBURNER_CHOICES = "none"
 
     known_initial_types = [
         "IPGlasma",
@@ -895,6 +1145,7 @@ if __name__ == "__main__":
         'seed_add': SEED_ADD,
         'check_point_flag': CHECK_POINT,
         'afterburner_type': AFTERBURNER_TYPE,
+        'afterburner_choices': AFTERBURNER_CHOICES,
         'kompost_filename': KOMPOST_FILENAME,
     }
 
